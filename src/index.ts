@@ -63,6 +63,15 @@ function saveCachedSession(access_token: string, refresh_token: string): void {
   } catch { /* non-fatal — next startup will re-exchange */ }
 }
 
+// Set when authentication could not be established. The server still starts and
+// answers initialize/tools/list — MCP introspection must not require credentials —
+// and every tool call reports this instead of returning data.
+let authError: string | null = null
+
+// Resolves when the first initAuth() run has finished. Tool calls await this so a
+// call arriving during startup cannot run against a half-initialised client.
+let authReady: Promise<void> | null = null
+
 async function initAuth(options: {
   mcpToken?: string
   legacyJwt?: string
@@ -72,10 +81,12 @@ async function initAuth(options: {
   const mcpToken = options.mcpToken ?? process.env.BURN_MCP_TOKEN
   const exchangeUrl = options.exchangeUrl ?? EXCHANGE_URL
 
+  authError = null
+
   if (!mcpToken && !legacyJwt) {
-    console.error('Error: BURN_MCP_TOKEN environment variable is required.')
-    console.error('Get your token from: Burn App -> Settings -> MCP Server -> Generate Token')
-    process.exit(1)
+    authError = 'BURN_MCP_TOKEN is not set. Get your token from: Burn App -> Settings -> MCP Server -> Generate Token'
+    console.error(`Error: ${authError}`)
+    return
   }
 
   if (legacyJwt) {
@@ -110,9 +121,9 @@ async function initAuth(options: {
 
     if (!resp.ok) {
       const body = await resp.json().catch(() => ({})) as any
-      console.error(`Error: Token exchange failed (${resp.status}): ${body.error || 'Unknown'}`)
-      console.error('Tokens expire after 30 days. Generate a new one in Burn App → Settings → MCP Server.')
-      process.exit(1)
+      authError = `Token exchange failed (${resp.status}): ${body.error || 'Unknown'}. Tokens expire after 30 days — generate a new one in Burn App -> Settings -> MCP Server.`
+      console.error(`Error: ${authError}`)
+      return
     }
 
     const { access_token, refresh_token } = await resp.json() as any
@@ -122,8 +133,9 @@ async function initAuth(options: {
       refresh_token,
     })
     if (sessionError) {
-      console.error('Error: Failed to set session.', sessionError.message)
-      process.exit(1)
+      authError = `Failed to set session: ${sessionError.message}`
+      console.error(`Error: ${authError}`)
+      return
     }
 
     // Cache for next startup + listen for refresh
@@ -135,9 +147,8 @@ async function initAuth(options: {
     })
     console.error('Burn MCP: session exchanged and cached')
   } catch (err: any) {
-    console.error('Error: Could not reach token exchange endpoint.', err.message)
-    console.error(`URL: ${exchangeUrl}`)
-    process.exit(1)
+    authError = `Could not reach token exchange endpoint (${exchangeUrl}): ${err.message}`
+    console.error(`Error: ${authError}`)
   }
 }
 
@@ -337,6 +348,8 @@ function flameSummary(row: any): any {
 /** Wrap a handler with rate limiting */
 function rateLimited<T>(handler: (args: T) => Promise<{ content: { type: 'text'; text: string }[] }>) {
   return async (args: T) => {
+    if (authReady) await authReady
+    if (authError) return textResult(`Not authenticated: ${authError}`)
     const err = checkRateLimit()
     if (err) return textResult(err)
     return handler(args)
@@ -1668,19 +1681,23 @@ export default async function createServer(context: {
   env?: Record<string, string | undefined>
 } = {}) {
   const env = context.env ?? process.env
-  await initAuth({
+  authReady = initAuth({
     mcpToken: context.config?.BURN_MCP_TOKEN ?? env.BURN_MCP_TOKEN,
     legacyJwt: env.BURN_SUPABASE_TOKEN,
     exchangeUrl: env.BURN_MCP_EXCHANGE_URL,
   })
+  await authReady
   return server
 }
 
 async function main() {
-  await initAuth()
+  // Connect first: initialize/tools/list must work even when auth fails, so the
+  // client can show the tool list and surface a useful error on the first call.
+  authReady = initAuth()
   const transport = new StdioServerTransport()
   await server.connect(transport)
   console.error('Burn MCP Server running on stdio')
+  await authReady
 }
 
 if (require.main === module) {
